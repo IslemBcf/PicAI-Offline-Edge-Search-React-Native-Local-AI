@@ -1,17 +1,39 @@
-import { Link } from 'expo-router';
-import { StyleSheet } from 'react-native';
-
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
+import { useRouter } from 'expo-router';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { LightThemeColors, Spacing, BorderRadius, Shadows } from '../constants/theme';
 
 export default function ModalScreen() {
+  const router = useRouter();
+
   return (
-    <ThemedView style={styles.container}>
-      <ThemedText type="title">This is a modal</ThemedText>
-      <Link href="/" dismissTo style={styles.link}>
-        <ThemedText type="link">Go to home screen</ThemedText>
-      </Link>
-    </ThemedView>
+    <View style={styles.container}>
+      {/* Icon */}
+      <View style={styles.iconContainer}>
+        <MaterialCommunityIcons
+          name="information-outline"
+          size={28}
+          color={LightThemeColors.primary}
+        />
+      </View>
+
+      {/* Title */}
+      <Text style={styles.title}>About Lumina AI</Text>
+
+      {/* Description */}
+      <Text style={styles.description}>
+        Search your photo gallery using natural language powered by AI. Find any memory in seconds.
+      </Text>
+
+      {/* Back Button */}
+      <TouchableOpacity
+        style={styles.backButton}
+        onPress={() => router.back()}
+        activeOpacity={0.85}
+      >
+        <Text style={styles.backButtonText}>Go to Home</Text>
+      </TouchableOpacity>
+    </View>
   );
 }
 
@@ -20,10 +42,44 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 20,
+    padding: Spacing.xxl,
+    backgroundColor: LightThemeColors.background,
   },
-  link: {
-    marginTop: 15,
-    paddingVertical: 15,
+  iconContainer: {
+    width: 64,
+    height: 64,
+    borderRadius: BorderRadius.lg,
+    backgroundColor: LightThemeColors.primaryLighter,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: Spacing.xl,
+  },
+  title: {
+    fontSize: 24,
+    fontWeight: '700',
+    color: LightThemeColors.text,
+    marginBottom: Spacing.md,
+    letterSpacing: -0.3,
+  },
+  description: {
+    fontSize: 15,
+    fontWeight: '400',
+    color: LightThemeColors.textSecondary,
+    textAlign: 'center',
+    lineHeight: 24,
+    marginBottom: Spacing.xxl,
+    paddingHorizontal: Spacing.lg,
+  },
+  backButton: {
+    backgroundColor: LightThemeColors.primary,
+    borderRadius: BorderRadius.md,
+    paddingVertical: 14,
+    paddingHorizontal: Spacing.xxl,
+    ...Shadows.primaryGlow,
+  },
+  backButtonText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#FFFFFF',
   },
 });
