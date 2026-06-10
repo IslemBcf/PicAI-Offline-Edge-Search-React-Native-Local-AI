@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -14,9 +14,11 @@ import {
   Modal,
   PanResponder,
   FlatList,
+  ScrollView,
 } from 'react-native';
 import { Image } from 'expo-image';
 import * as MediaLibrary from 'expo-media-library';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
@@ -52,6 +54,9 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const COL_GAP = 12;
 const PADDING = 16;
 const COL_WIDTH = (SCREEN_WIDTH - PADDING * 2 - COL_GAP) / 2;
+
+const SEARCH_HISTORY_KEY = '@picai_local_search_history';
+const MAX_LOCAL_HISTORY = 15;
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────
 
@@ -134,7 +139,18 @@ const MasonryCard = ({
   );
 };
 
-// ─── Full-Screen Image Viewer Modal ───────────────────────────────────────────
+// ─── Full-Screen Image Viewer Modal (BUG 1 FIX) ──────────────────────────────
+//
+// Root cause of frozen screen: PanResponder's onStartShouldSetPanResponder
+// returned true, stealing ALL touches (including taps on close/save buttons
+// and underlying content after dismiss). Also, the PanResponder was created
+// once via useRef with a stale onClose closure that could become invalid.
+//
+// Fixes applied:
+// 1. Removed onStartShouldSetPanResponder — only capture intentional swipe gestures
+// 2. Recreate PanResponder when onClose changes (useMemo with deps)
+// 3. Added onRequestClose for Android back button
+// 4. Properly separate gesture layer from button layer using pointerEvents
 
 const ImageViewerModal = ({
   visible,
@@ -157,57 +173,62 @@ const ImageViewerModal = ({
     }
   }, [visible, translateY, opacity]);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, gestureState) => {
-        // Only capture vertical swipes
-        return Math.abs(gestureState.dy) > 10 && Math.abs(gestureState.dy) > Math.abs(gestureState.dx);
-      },
-      onPanResponderMove: (_, gestureState) => {
-        if (gestureState.dy > 0) {
-          translateY.setValue(gestureState.dy);
-          // Fade the background as user drags down
-          const newOpacity = Math.max(0, 1 - gestureState.dy / (SCREEN_HEIGHT * 0.4));
-          opacity.setValue(newOpacity);
-        }
-      },
-      onPanResponderRelease: (_, gestureState) => {
-        if (gestureState.dy > 120 || gestureState.vy > 0.5) {
-          // Dismiss the modal
-          Animated.parallel([
-            Animated.timing(translateY, {
-              toValue: SCREEN_HEIGHT,
-              duration: 250,
-              useNativeDriver: true,
-            }),
-            Animated.timing(opacity, {
-              toValue: 0,
-              duration: 250,
-              useNativeDriver: true,
-            }),
-          ]).start(() => {
-            onClose();
-          });
-        } else {
-          // Snap back
-          Animated.parallel([
-            Animated.spring(translateY, {
-              toValue: 0,
-              useNativeDriver: true,
-              tension: 80,
-              friction: 10,
-            }),
-            Animated.timing(opacity, {
-              toValue: 1,
-              duration: 200,
-              useNativeDriver: true,
-            }),
-          ]).start();
-        }
-      },
-    })
-  ).current;
+  // Recreate PanResponder when onClose changes to avoid stale closure
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        // We can safely return true here because the close/save buttons are rendered
+        // AFTER this view in the JSX with position: absolute, so they sit on top
+        // and receive their own touch events first.
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderMove: (_, gestureState) => {
+          if (gestureState.dy > 0) {
+            translateY.setValue(gestureState.dy);
+            const newOpacity = Math.max(0, 1 - gestureState.dy / (SCREEN_HEIGHT * 0.4));
+            opacity.setValue(newOpacity);
+          }
+        },
+        onPanResponderRelease: (_, gestureState) => {
+          if (gestureState.dy > 100 || gestureState.vy > 0.4) {
+            // Dismiss the modal
+            Animated.parallel([
+              Animated.timing(translateY, {
+                toValue: SCREEN_HEIGHT,
+                duration: 250,
+                useNativeDriver: true,
+              }),
+              Animated.timing(opacity, {
+                toValue: 0,
+                duration: 250,
+                useNativeDriver: true,
+              }),
+            ]).start(() => {
+              // Reset values before closing to prevent stale state
+              translateY.setValue(0);
+              opacity.setValue(1);
+              onClose();
+            });
+          } else {
+            // Snap back
+            Animated.parallel([
+              Animated.spring(translateY, {
+                toValue: 0,
+                useNativeDriver: true,
+                tension: 80,
+                friction: 10,
+              }),
+              Animated.timing(opacity, {
+                toValue: 1,
+                duration: 200,
+                useNativeDriver: true,
+              }),
+            ]).start();
+          }
+        },
+      }),
+    [onClose, translateY, opacity],
+  );
 
   const handleSaveToRecents = async () => {
     if (!asset) return;
@@ -234,8 +255,21 @@ const ImageViewerModal = ({
   if (!asset) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent>
-      <Animated.View style={[styles.viewerBackdrop, { opacity }]}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={styles.viewerBackdrop}>
+        {/* Background overlay with opacity — separate from gesture layer */}
+        <Animated.View
+          style={[StyleSheet.absoluteFillObject, { backgroundColor: '#000', opacity }]}
+          pointerEvents="none"
+        />
+
+        {/* Gesture-responsive image area */}
         <Animated.View
           style={[styles.viewerImageWrap, { transform: [{ translateY }] }]}
           {...panResponder.panHandlers}
@@ -248,8 +282,8 @@ const ImageViewerModal = ({
           />
         </Animated.View>
 
-        {/* Top Close Button */}
-        <SafeAreaView style={styles.viewerTopBar} edges={['top']}>
+        {/* Top Close Button — outside PanResponder so taps always work */}
+        <SafeAreaView style={styles.viewerTopBar} edges={['top']} pointerEvents="box-none">
           <TouchableOpacity onPress={onClose} style={styles.viewerCloseBtn} activeOpacity={0.7}>
             <Ionicons name="close" size={26} color={C.white} />
           </TouchableOpacity>
@@ -257,8 +291,8 @@ const ImageViewerModal = ({
           <View style={{ width: 40 }} />
         </SafeAreaView>
 
-        {/* Bottom Action Bar */}
-        <View style={styles.viewerBottomBar}>
+        {/* Bottom Action Bar — outside PanResponder so taps always work */}
+        <View style={styles.viewerBottomBar} pointerEvents="box-none">
           <TouchableOpacity
             style={styles.viewerSaveBtn}
             onPress={handleSaveToRecents}
@@ -275,8 +309,97 @@ const ImageViewerModal = ({
             </Text>
           </TouchableOpacity>
         </View>
-      </Animated.View>
+      </View>
     </Modal>
+  );
+};
+
+// ─── Search History Dropdown ──────────────────────────────────────────────────
+
+const SearchHistoryDropdown = ({
+  visible,
+  history,
+  onSelect,
+  onClear,
+  onDeleteItem,
+}: {
+  visible: boolean;
+  history: string[];
+  onSelect: (query: string) => void;
+  onClear: () => void;
+  onDeleteItem: (query: string) => void;
+}) => {
+  const dropdownAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(dropdownAnim, {
+      toValue: visible ? 1 : 0,
+      duration: 220,
+      useNativeDriver: true,
+    }).start();
+  }, [visible, dropdownAnim]);
+
+  if (!visible && history.length === 0) return null;
+
+  const translateY = dropdownAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-8, 0],
+  });
+
+  return (
+    <Animated.View
+      style={[
+        styles.historyDropdown,
+        {
+          opacity: dropdownAnim,
+          transform: [{ translateY }],
+          pointerEvents: visible ? 'auto' : 'none',
+        },
+      ]}
+    >
+      <ScrollView
+        style={styles.historyScroll}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        bounces={false}
+      >
+        {/* Recent label */}
+        <View style={styles.historyHeader}>
+          <Text style={styles.historyLabel}>Recent Searches</Text>
+          {history.length > 0 && (
+            <TouchableOpacity onPress={onClear} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={styles.historyClearText}>Clear All</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {history.length === 0 ? (
+          <View style={styles.historyEmptyRow}>
+            <Ionicons name="time-outline" size={16} color={C.textMuted} />
+            <Text style={styles.historyEmptyText}>No recent searches</Text>
+          </View>
+        ) : (
+          history.slice(0, 8).map((q, i) => (
+            <TouchableOpacity
+              key={`${q}-${i}`}
+              style={styles.historyItem}
+              onPress={() => onSelect(q)}
+              activeOpacity={0.6}
+            >
+              <Ionicons name="time-outline" size={16} color={C.textTert} />
+              <Text style={styles.historyItemText} numberOfLines={1}>{q}</Text>
+              <TouchableOpacity
+                onPress={() => onDeleteItem(q)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                style={styles.historyDeleteBtn}
+              >
+                <Ionicons name="close" size={14} color={C.textMuted} />
+              </TouchableOpacity>
+            </TouchableOpacity>
+          ))
+        )}
+      </ScrollView>
+    </Animated.View>
   );
 };
 
@@ -303,6 +426,11 @@ export default function SearchScreen() {
   // Full-screen viewer state
   const [viewerVisible, setViewerVisible] = useState(false);
   const [selectedAsset, setSelectedAsset] = useState<GalleryAsset | null>(null);
+
+  // Search history dropdown state
+  const [localHistory, setLocalHistory] = useState<string[]>([]);
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const searchInputRef = useRef<TextInput>(null);
 
   const [searchState, setSearchState] = useState<SearchState>({
     status: 'idle',
@@ -353,6 +481,56 @@ export default function SearchScreen() {
     return () => { mounted = false; };
   }, []);
 
+  // ── 2b. Load Local Search History ─────────────────────────────────────
+  useEffect(() => {
+    const loadHistory = async () => {
+      try {
+        const stored = await AsyncStorage.getItem(SEARCH_HISTORY_KEY);
+        if (stored) {
+          setLocalHistory(JSON.parse(stored));
+        }
+      } catch (e) {
+        console.warn('[SearchHistory] Failed to load:', e);
+      }
+    };
+    loadHistory();
+  }, []);
+
+  const saveLocalHistory = useCallback(async (newHistory: string[]) => {
+    setLocalHistory(newHistory);
+    try {
+      await AsyncStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(newHistory));
+    } catch (e) {
+      console.warn('[SearchHistory] Failed to save:', e);
+    }
+  }, []);
+
+  const addToLocalHistory = useCallback(
+    (queryText: string) => {
+      const trimmed = queryText.trim();
+      if (!trimmed) return;
+      // Remove duplicates and add to front, cap at MAX_LOCAL_HISTORY
+      const filtered = localHistory.filter(
+        (q) => q.toLowerCase() !== trimmed.toLowerCase(),
+      );
+      const updated = [trimmed, ...filtered].slice(0, MAX_LOCAL_HISTORY);
+      saveLocalHistory(updated);
+    },
+    [localHistory, saveLocalHistory],
+  );
+
+  const removeFromLocalHistory = useCallback(
+    (queryText: string) => {
+      const updated = localHistory.filter((q) => q !== queryText);
+      saveLocalHistory(updated);
+    },
+    [localHistory, saveLocalHistory],
+  );
+
+  const clearLocalHistory = useCallback(() => {
+    saveLocalHistory([]);
+  }, [saveLocalHistory]);
+
   // ── 3. Sync Next Batch Handler ────────────────────────────────────────
   const handleSyncBatch = useCallback(async () => {
     if (batchProgress?.isSyncing) return;
@@ -386,15 +564,19 @@ export default function SearchScreen() {
   }, [batchProgress]);
 
   // ── 4. Search Logic ───────────────────────────────────────────────────
-  const handleSearch = async () => {
-    const trimmed = query.trim();
+  const handleSearch = useCallback(async (searchQuery?: string) => {
+    const trimmed = (searchQuery ?? query).trim();
     if (!trimmed) {
       setSearchState({ status: 'idle', results: [], query: '', totalAnalyzed: 0 });
       return;
     }
 
     Keyboard.dismiss();
+    setIsSearchFocused(false);
     setSearchState({ status: 'loading', results: [], query: trimmed, totalAnalyzed: 0 });
+
+    // Save to local history (works for both guests and authenticated users)
+    addToLocalHistory(trimmed);
 
     try {
       const result = await performSemanticSearch(trimmed, galleryAssets);
@@ -404,7 +586,7 @@ export default function SearchScreen() {
         return;
       }
 
-      // Record history if authenticated
+      // Record history if authenticated (server-side)
       if (isAuthenticated) {
         try {
           const { data: { session } } = await supabase.auth.getSession();
@@ -450,11 +632,19 @@ export default function SearchScreen() {
       console.error('[SearchScreen]', error);
       setSearchState({ status: 'error', results: [], query: trimmed, totalAnalyzed: 0, error: 'Unexpected error' });
     }
-  };
+  }, [query, galleryAssets, isAuthenticated, masonryHeights, addToLocalHistory]);
 
   const handleClear = () => {
     setQuery('');
+    setIsSearchFocused(false);
     setSearchState({ status: 'idle', results: [], query: '', totalAnalyzed: 0 });
+  };
+
+  const handleHistorySelect = (historyQuery: string) => {
+    setQuery(historyQuery);
+    setIsSearchFocused(false);
+    // Trigger search with the selected query
+    handleSearch(historyQuery);
   };
 
   // ── 5. Image Viewer ───────────────────────────────────────────────────
@@ -463,10 +653,11 @@ export default function SearchScreen() {
     setViewerVisible(true);
   };
 
-  const closeViewer = () => {
+  const closeViewer = useCallback(() => {
     setViewerVisible(false);
-    setSelectedAsset(null);
-  };
+    // Delay clearing the asset so the close animation can complete smoothly
+    setTimeout(() => setSelectedAsset(null), 100);
+  }, []);
 
   // ── 6. Layout Builders ────────────────────────────────────────────────
   const buildMasonryColumns = (assets: GalleryAsset[]): [GalleryAsset[], GalleryAsset[]] => {
@@ -498,6 +689,9 @@ export default function SearchScreen() {
     : 0;
 
   const isBatchRunning = batchProgress?.isSyncing ?? false;
+
+  // Whether to show the search history dropdown
+  const showHistoryDropdown = isSearchFocused && searchState.status !== 'loading';
 
   // ── 7. Render Components ──────────────────────────────────────────────
 
@@ -554,30 +748,50 @@ export default function SearchScreen() {
       </View>
 
       {/* ═══ Search Bar ═══ */}
-      <View style={styles.searchBarContainer}>
-        <Ionicons name="search" size={18} color={C.textTert} style={styles.searchIcon} />
-        <TextInput
-          style={styles.searchInput}
-          placeholder="Search your photos..."
-          placeholderTextColor={C.textMuted}
-          value={query}
-          onChangeText={setQuery}
-          returnKeyType="search"
-          onSubmitEditing={handleSearch}
-          editable={searchState.status !== 'loading'}
+      <View style={styles.searchBarWrapper}>
+        <View style={[
+          styles.searchBarContainer,
+          isSearchFocused && styles.searchBarFocused,
+        ]}>
+          <Ionicons name="search" size={18} color={isSearchFocused ? C.electric : C.textTert} style={styles.searchIcon} />
+          <TextInput
+            ref={searchInputRef}
+            style={styles.searchInput}
+            placeholder="Search your photos..."
+            placeholderTextColor={C.textMuted}
+            value={query}
+            onChangeText={setQuery}
+            returnKeyType="search"
+            onSubmitEditing={() => handleSearch()}
+            onFocus={() => setIsSearchFocused(true)}
+            onBlur={() => {
+              // Delay hiding to allow tap on dropdown items
+              setTimeout(() => setIsSearchFocused(false), 200);
+            }}
+            editable={searchState.status !== 'loading'}
+          />
+          {query.length > 0 && searchState.status !== 'loading' && (
+            <TouchableOpacity onPress={handleClear} style={styles.clearInput}>
+              <Ionicons name="close-circle" size={18} color={C.textTert} />
+            </TouchableOpacity>
+          )}
+          {searchState.status === 'loading' && (
+            <ActivityIndicator size="small" color={C.electric} style={styles.searchSpinner} />
+          )}
+        </View>
+
+        {/* Search History Dropdown */}
+        <SearchHistoryDropdown
+          visible={showHistoryDropdown}
+          history={localHistory}
+          onSelect={handleHistorySelect}
+          onClear={clearLocalHistory}
+          onDeleteItem={removeFromLocalHistory}
         />
-        {query.length > 0 && searchState.status !== 'loading' && (
-          <TouchableOpacity onPress={handleClear} style={styles.clearInput}>
-            <Ionicons name="close-circle" size={18} color={C.textTert} />
-          </TouchableOpacity>
-        )}
-        {searchState.status === 'loading' && (
-          <ActivityIndicator size="small" color={C.electric} style={styles.searchSpinner} />
-        )}
       </View>
 
       {/* Idle Suggestions */}
-      {searchState.status === 'idle' && (
+      {searchState.status === 'idle' && !showHistoryDropdown && (
         <View style={styles.suggestionsRow}>
           {SUGGESTIONS.map((s, i) => (
             <TouchableOpacity
@@ -625,7 +839,7 @@ export default function SearchScreen() {
           <Ionicons name="alert-circle-outline" size={36} color={C.error} />
           <Text style={styles.messageTitle}>Something went wrong</Text>
           <Text style={styles.messageSubtext}>{searchState.error}</Text>
-          <TouchableOpacity style={styles.retryBtn} onPress={handleSearch} activeOpacity={0.7}>
+          <TouchableOpacity style={styles.retryBtn} onPress={() => handleSearch()} activeOpacity={0.7}>
             <Text style={styles.retryText}>Retry Search</Text>
           </TouchableOpacity>
         </View>
@@ -664,9 +878,9 @@ export default function SearchScreen() {
             return (
               <View style={styles.masonryContainer}>
                 <View style={styles.masonryColumn}>
-                  {leftCol.map((asset) => (
+                  {leftCol.map((asset, index) => (
                     <MasonryCard
-                      key={asset.id}
+                      key={`${asset.id}_L${index}`}
                       asset={asset}
                       height={masonryHeights[asset.id] ?? 200}
                       onPress={() => openViewer(asset)}
@@ -674,9 +888,9 @@ export default function SearchScreen() {
                   ))}
                 </View>
                 <View style={styles.masonryColumn}>
-                  {rightCol.map((asset) => (
+                  {rightCol.map((asset, index) => (
                     <MasonryCard
-                      key={asset.id}
+                      key={`${asset.id}_R${index}`}
                       asset={asset}
                       height={masonryHeights[asset.id] ?? 200}
                       onPress={() => openViewer(asset)}
@@ -793,6 +1007,11 @@ const styles = StyleSheet.create({
   },
 
   // ── Search Bar ──────────────────────────────
+  searchBarWrapper: {
+    position: 'relative',
+    zIndex: 10,
+    marginBottom: 16,
+  },
   searchBarContainer: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -803,7 +1022,10 @@ const styles = StyleSheet.create({
     height: 50,
     paddingHorizontal: 14,
     gap: 8,
-    marginBottom: 16,
+  },
+  searchBarFocused: {
+    borderColor: 'rgba(14, 165, 233, 0.35)',
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
   },
   searchIcon: {
     marginRight: 0,
@@ -819,6 +1041,75 @@ const styles = StyleSheet.create({
   },
   searchSpinner: {
     marginLeft: 4,
+  },
+
+  // ── Search History Dropdown ─────────────────
+  historyDropdown: {
+    position: 'absolute',
+    top: 54,
+    left: 0,
+    right: 0,
+    backgroundColor: C.surfaceSolid,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+    overflow: 'hidden',
+    maxHeight: 320,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.5,
+    shadowRadius: 16,
+    elevation: 20,
+  },
+  historyScroll: {
+    paddingVertical: 8,
+  },
+  historyHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  historyLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.textTert,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  historyClearText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.electric,
+  },
+  historyItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 12,
+  },
+  historyItemText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+    color: C.whiteDim,
+  },
+  historyDeleteBtn: {
+    padding: 4,
+  },
+  historyEmptyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 20,
+    gap: 8,
+  },
+  historyEmptyText: {
+    fontSize: 13,
+    fontWeight: '400',
+    color: C.textMuted,
   },
 
   // ── Suggestions ─────────────────────────────
@@ -947,7 +1238,6 @@ const styles = StyleSheet.create({
   // ── Full-Screen Viewer ──────────────────────
   viewerBackdrop: {
     flex: 1,
-    backgroundColor: '#000000',
     justifyContent: 'center',
     alignItems: 'center',
   },

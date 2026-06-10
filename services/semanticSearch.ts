@@ -120,18 +120,22 @@ export async function performSemanticSearch(
     const { data: { user }, error: authError } = await supabase.auth.getUser();
     const userId = user?.id || '00000000-0000-0000-0000-000000000000';
 
-    // 2. Generate text embedding for the query with Gemini multimodal alignment prefix
+    // 2. Generate text embedding for the query.
+    // We MUST use the official Gemini prefix here. Without it, text embeddings 
+    // and image embeddings are completely unaligned in vector space (scoring ~0.35).
+    // With it, a generic search like "car" scores ~0.64, clearing our threshold.
     const enhancedQuery = "task: search result | query: " + trimmed;
     const queryEmbedding = await generateTextEmbedding(enhancedQuery);
     if (!queryEmbedding) {
       throw new Error('Failed to generate query embedding.');
     }
 
-    // 3. Perform vector similarity search via Supabase RPC
+    // 3. Perform vector similarity search via Supabase RPC.
+    // Quality cutoff set to 0.60 as requested.
     const { data, error: rpcError } = await supabase.rpc('match_photos', {
       query_embedding: queryEmbedding,
-      match_threshold: 0.58,
-      match_count: 50,
+      match_threshold: 0.60,
+      match_count: 15,
       p_user_id: userId
     });
 
@@ -144,8 +148,20 @@ export async function performSemanticSearch(
       };
     }
 
-    const matches = (data as MatchResult[]) || [];
-    console.log(`[SemanticSearch] Found ${matches.length} raw matches above threshold.`);
+    // Sort results by similarity descending (highest relevance first)
+    const rawMatches = (data as MatchResult[]) || [];
+    let matches = rawMatches.sort((a, b) => b.similarity - a.similarity);
+
+    // 4. Client-Side Drop-Off Filter (Safety Net)
+    // If we have matches, prevent low-scoring irrelevant noise from padding the results.
+    if (matches.length > 0) {
+      const topScore = matches[0].similarity;
+      // We truncate the array if the similarity drops drastically below the top score.
+      const DROP_OFF_TOLERANCE = 0.04;
+      matches = matches.filter(m => (topScore - m.similarity) <= DROP_OFF_TOLERANCE);
+    }
+
+    console.log(`[SemanticSearch] Found ${matches.length} matches after quality filtering.`);
     if (matches.length > 0) {
       console.log(`[SemanticSearch] Top match similarity: ${matches[0].similarity}`);
       console.log(`[SemanticSearch] Lowest match similarity: ${matches[matches.length - 1].similarity}`);
@@ -159,12 +175,23 @@ export async function performSemanticSearch(
       };
     }
 
-    // 4. Resolve matched assets DIRECTLY from the device's MediaLibrary
-    //    This completely bypasses the truncated localAssets array from the UI state.
-    const matchedIds = matches.map((m) => m.local_asset_id);
-    const matchedAssets = await resolveAssetsFromDevice(matchedIds);
+    // 4. Deduplicate asset IDs to prevent duplicate React keys.
+    //    The RPC can return the same local_asset_id more than once if duplicates
+    //    exist in photo_embeddings (e.g. re-indexed photos).
+    const seen = new Set<string>();
+    const uniqueIds: string[] = [];
+    for (const m of matches) {
+      if (!seen.has(m.local_asset_id)) {
+        seen.add(m.local_asset_id);
+        uniqueIds.push(m.local_asset_id);
+      }
+    }
 
-    console.log(`[SemanticSearch] Resolved ${matchedAssets.length}/${matches.length} assets from device.`);
+    // 5. Resolve matched assets DIRECTLY from the device's MediaLibrary
+    //    This completely bypasses the truncated localAssets array from the UI state.
+    const matchedAssets = await resolveAssetsFromDevice(uniqueIds);
+
+    console.log(`[SemanticSearch] Resolved ${matchedAssets.length}/${uniqueIds.length} unique assets from device.`);
 
     return {
       matchedAssets,
