@@ -1,50 +1,51 @@
-# Welcome to your Expo app 👋
+# PicAI - AI Image Finder & Memory Unlocker 🔍📱
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+PicAI is an advanced, privacy-first photo gallery search application built with React Native and Expo. It has evolved through two major architectural phases, demonstrating expertise in both **Cloud AI Infrastructure** and **On-Device Edge AI**.
 
-## Get started
+---
 
-1. Install dependencies
+## 📱 Version 2: Fully Offline Edge AI Search (Current)
+The latest iteration of PicAI was rebuilt from the ground up to be 100% offline and privacy-first. It leverages on-device machine learning to index and semantically search your personal photo gallery using natural language—without ever sending your private photos to a cloud server.
 
-   ```bash
-   npm install
-   ```
+### ✨ V2 Key Features
+- **Semantic Vector Search:** Search for images using natural language (e.g., "a dog on the beach", "my processor"). 
+- **100% Offline & Private:** Employs PyTorch's **ExecuTorch** to run `CLIP ViT-B/32` models entirely on-device. No backend APIs, no cloud cost, and no privacy compromises.
+- **Local HNSW Indexing:** High-performance Approximate Nearest Neighbor (ANN) search running locally on the mobile device.
+- **OCR Text Matching:** Automatically extracts text from images, allowing you to search for photos containing specific printed words.
 
-2. Start the app
+### 📸 V2 Screenshots (Local Edge AI)
+<div style="display: flex; flex-direction: row; gap: 10px; overflow-x: auto;">
+  <img src="./assets/screenshots/1.png" width="250" alt="V2 Screenshot 1" />
+  <img src="./assets/screenshots/2.png" width="250" alt="V2 Screenshot 2" />
+  <img src="./assets/screenshots/3.png" width="250" alt="V2 Screenshot 3" />
+</div>
 
-   ```bash
-   npx expo start
-   ```
+---
 
-In the output, you'll find options to open the app in a
+## ☁️ Version 1: Cloud-Based "Memory Unlocker"
+The original version of PicAI was a cloud-connected powerhouse that utilized Google's Gemini AI and Supabase to not only search photos but actively "unlock new memories" by analyzing image contexts and generating rich metadata.
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+### ✨ V1 Key Features
+- **Cloud Vector Database:** Utilized **Supabase** with the `pgvector` extension for storing and querying photo embeddings.
+- **Google Gemini API:** Leveraged Gemini embeddings and multimodal capabilities to deeply analyze photos and provide intelligent search results.
+- **Memory Unlocker:** An AI-driven feature that surfaced forgotten photos and generated nostalgic context around your camera roll.
 
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
+### 📸 V1 Screenshots (Cloud AI & Memories)
+<div style="display: flex; flex-direction: row; gap: 10px; overflow-x: auto;">
+  <img src="./assets/screenshots/1_Mem.png" width="250" alt="V1 Screenshot 1" />
+  <img src="./assets/screenshots/2_Mem.png" width="250" alt="V1 Screenshot 2" />
+  <img src="./assets/screenshots/3_Mem.png" width="250" alt="V1 Screenshot 3" />
+</div>
 
-## Get a fresh project
+---
 
-When you're ready, run:
+## 🚀 Technology Stack
+- **Frontend:** React Native, Expo, TypeScript
+- **Edge AI (V2):** `react-native-executorch` (ExecuTorch), Local CLIP ViT-B/32, Local HNSW Indexing
+- **Cloud AI (V1):** Supabase (PostgreSQL + pgvector), Google Gemini API
+- **Utilities:** Expo Media Library, Async Storage
 
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+## 💻 Getting Started
+1. Install dependencies: `npm install`
+2. Start the Metro bundler: `npx expo start`
+3. Run on device: `npx expo run:android` or `npx expo run:ios`

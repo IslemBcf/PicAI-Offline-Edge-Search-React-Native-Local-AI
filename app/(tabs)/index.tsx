@@ -26,7 +26,7 @@ import { supabase } from '../../services/supabase';
 import { deductSearchCredit, addSearchHistory } from '../../services/database';
 import { fetchRecentPhotos, GalleryAsset } from '../../services/gallery';
 import { performSemanticSearch } from '../../services/semanticSearch';
-import { syncNextBatch, getGalleryStats, BatchProgress, GalleryStats } from '../../services/indexer';
+import { autoIndexGallery } from '../../services/indexer';
 import { useAuth } from '../../context/AuthContext';
 
 // ─── Design Tokens ────────────────────────────────────────────────────────────
@@ -414,14 +414,9 @@ export default function SearchScreen() {
   const [galleryAssets, setGalleryAssets] = useState<GalleryAsset[]>([]);
   const [masonryHeights, setMasonryHeights] = useState<Record<string, number>>({});
 
-  // Sync Hub state
-  const [galleryStats, setGalleryStats] = useState<GalleryStats>({
-    totalOnDevice: 0,
-    totalIndexed: 0,
-    hasMore: false,
-  });
-  const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
-  const [syncToast, setSyncToast] = useState<string | null>(null);
+  // Automated Indexing state
+  const [statusMessage, setStatusMessage] = useState<string>('Initializing...');
+  const [isReady, setIsReady] = useState<boolean>(false);
 
   // Full-screen viewer state
   const [viewerVisible, setViewerVisible] = useState(false);
@@ -446,16 +441,18 @@ export default function SearchScreen() {
     }
   }, [isAuthenticated, isGuest, router]);
 
-  // ── 2. Initial Gallery Load + Stats ───────────────────────────────────
+  // ── 2. Automated Indexing Pipeline ────────────────────────────────────
   useEffect(() => {
     let mounted = true;
-    const loadGallery = async () => {
+    const initApp = async () => {
       try {
         setIsLoadingGallery(true);
+        
+        // Load initial display assets
         const { assets, hasPermission } = await fetchRecentPhotos();
         if (mounted && hasPermission) {
+          console.log(`[Indexer] Found ${assets.length} images in device gallery`);
           setGalleryAssets(assets);
-
           const heights: Record<string, number> = {};
           assets.forEach((asset) => {
             if (asset.width && asset.height) {
@@ -468,16 +465,22 @@ export default function SearchScreen() {
           setMasonryHeights(heights);
         }
 
-        // Fetch gallery stats for the Sync Hub
-        const stats = await getGalleryStats();
-        if (mounted) setGalleryStats(stats);
+        // Trigger the automated indexer
+        await autoIndexGallery((msg) => {
+          if (mounted) {
+            setStatusMessage(msg);
+            if (msg === 'Local AI indexing complete!') {
+              setIsReady(true);
+            }
+          }
+        });
       } catch (e) {
-        console.error('Failed to load gallery', e);
+        console.error('Failed app initialization', e);
       } finally {
         if (mounted) setIsLoadingGallery(false);
       }
     };
-    loadGallery();
+    initApp();
     return () => { mounted = false; };
   }, []);
 
@@ -531,37 +534,7 @@ export default function SearchScreen() {
     saveLocalHistory([]);
   }, [saveLocalHistory]);
 
-  // ── 3. Sync Next Batch Handler ────────────────────────────────────────
-  const handleSyncBatch = useCallback(async () => {
-    if (batchProgress?.isSyncing) return;
-
-    setBatchProgress({
-      isSyncing: true,
-      processed: 0,
-      batchSize: 50,
-      succeeded: 0,
-      failed: 0,
-      error: null,
-    });
-    setSyncToast(null);
-
-    const finalProgress = await syncNextBatch(50, (status) => {
-      setBatchProgress({ ...status });
-    });
-
-    // Refresh stats after batch completes
-    const updatedStats = await getGalleryStats();
-    setGalleryStats(updatedStats);
-
-    if (finalProgress.error) {
-      setSyncToast(`⚠️ ${finalProgress.error}`);
-    } else {
-      setSyncToast(`✅ ${finalProgress.succeeded} memories unlocked!`);
-    }
-
-    // Clear toast after 4 seconds
-    setTimeout(() => setSyncToast(null), 4000);
-  }, [batchProgress]);
+  // No handleSyncBatch needed since indexing is automated.
 
   // ── 4. Search Logic ───────────────────────────────────────────────────
   const handleSearch = useCallback(async (searchQuery?: string) => {
@@ -683,13 +656,6 @@ export default function SearchScreen() {
   const currentDisplayAssets = searchState.status === 'success' ? searchState.results : (searchState.status === 'idle' ? galleryAssets : []);
   const [leftCol, rightCol] = buildMasonryColumns(currentDisplayAssets);
 
-  // Progress bar calculations
-  const progressPercent = galleryStats.totalOnDevice > 0
-    ? Math.min(100, Math.round((galleryStats.totalIndexed / galleryStats.totalOnDevice) * 100))
-    : 0;
-
-  const isBatchRunning = batchProgress?.isSyncing ?? false;
-
   // Whether to show the search history dropdown
   const showHistoryDropdown = isSearchFocused && searchState.status !== 'loading';
 
@@ -697,54 +663,16 @@ export default function SearchScreen() {
 
   const renderHeader = () => (
     <View style={styles.headerBlock}>
-      {/* ═══ Sync Hub Card ═══ */}
-      <View style={styles.syncHubCard}>
-        <View style={styles.syncHubHeader}>
-          <MaterialCommunityIcons name="brain" size={20} color={C.electric} />
-          <Text style={styles.syncHubTitle}>
-            AI Gallery: {galleryStats.totalIndexed} / {galleryStats.totalOnDevice} Photos
+      {/* ═══ Automated Status Banner ═══ */}
+      <View style={[styles.syncHubCard, { paddingVertical: 12 }]}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
+          {!isReady && (
+            <ActivityIndicator size="small" color={C.electric} style={{ marginRight: 8 }} />
+          )}
+          <Text style={[styles.syncHubTitle, { color: isReady ? C.success : C.textSec }]}>
+            {statusMessage}
           </Text>
         </View>
-
-        {/* Progress Bar */}
-        <View style={styles.progressBarTrack}>
-          <View style={[styles.progressBarFill, { width: `${progressPercent}%` }]} />
-        </View>
-        <Text style={styles.progressLabel}>{progressPercent}% indexed</Text>
-
-        {/* Sync Toast */}
-        {syncToast && (
-          <View style={styles.syncToast}>
-            <Text style={styles.syncToastText}>{syncToast}</Text>
-          </View>
-        )}
-
-        {/* Sync Action Button */}
-        <TouchableOpacity
-          style={[
-            styles.syncButton,
-            isBatchRunning && styles.syncButtonDisabled,
-          ]}
-          onPress={handleSyncBatch}
-          activeOpacity={0.7}
-          disabled={isBatchRunning}
-        >
-          {isBatchRunning ? (
-            <>
-              <ActivityIndicator size="small" color={C.white} />
-              <Text style={styles.syncButtonText}>
-                Analyzing... {batchProgress?.processed ?? 0}/{batchProgress?.batchSize ?? 50}
-              </Text>
-            </>
-          ) : (
-            <>
-              <Ionicons name="sparkles" size={18} color={C.white} />
-              <Text style={styles.syncButtonText}>
-                {galleryStats.hasMore ? 'Unlock Next 50 Memories' : 'All Photos Indexed ✓'}
-              </Text>
-            </>
-          )}
-        </TouchableOpacity>
       </View>
 
       {/* ═══ Search Bar ═══ */}
@@ -768,7 +696,7 @@ export default function SearchScreen() {
               // Delay hiding to allow tap on dropdown items
               setTimeout(() => setIsSearchFocused(false), 200);
             }}
-            editable={searchState.status !== 'loading'}
+            editable={isReady && searchState.status !== 'loading'}
           />
           {query.length > 0 && searchState.status !== 'loading' && (
             <TouchableOpacity onPress={handleClear} style={styles.clearInput}>

@@ -13,9 +13,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system';
 import { useAuth } from '../../context/AuthContext';
-import { supabase } from '../../services/supabase';
-import { abortSync, resetIndexerState } from '../../services/indexer';
+import { abortSync, resetIndexerState, localIndex } from '../../services/indexer';
 
 // ─── Design Tokens ────────────────────────────────────────────────────────────
 
@@ -62,20 +62,34 @@ export default function ProfileScreen() {
               // 2. Wipe local AsyncStorage indexed keys
               await resetIndexerState();
 
-              // 3. Wipe all rows from Supabase photo_embeddings
-              const { data: { user } } = await supabase.auth.getUser();
-              const userId = user?.id || '00000000-0000-0000-0000-000000000000';
-
-              const { error } = await supabase
-                .from('photo_embeddings')
-                .delete()
-                .eq('user_id', userId);
-
-              if (error) {
-                throw new Error(error.message);
+              // 3. Wipe the local vector index file and the memory index
+              try {
+                const docDir = FileSystem.Paths?.document?.uri || (FileSystem as any).documentDirectory;
+                const path = docDir + (docDir.endsWith('/') ? '' : '/') + 'local_vector_index.bin';
+                if ((FileSystem as any).File) {
+                  const file = new (FileSystem as any).File(path);
+                  if (file.exists) file.delete();
+                } else {
+                  // @ts-ignore
+                  await FileSystem.deleteAsync(path, { idempotent: true });
+                }
+              } catch (e) {
+                console.log('[Profile] Could not delete local_vector_index.bin', e);
+              }
+              
+              const ASYNC_STORAGE_MAP_KEY = '@picai_vector_key_map';
+              await AsyncStorage.removeItem(ASYNC_STORAGE_MAP_KEY);
+              
+              // Clear the live instance if supported (otherwise we just re-sync to a fresh one on reload)
+              try {
+                if (typeof localIndex.delete === 'function') {
+                  localIndex.delete(); // Free JSI memory
+                }
+              } catch (e) {
+                console.warn('[Profile] Could not release localIndex:', e);
               }
 
-              console.log('[Profile] Supabase photo_embeddings wiped.');
+              console.log('[Profile] Local edge index wiped completely.');
               Alert.alert('Reset Complete', 'All indexed data has been deleted. Close and reopen the app to begin a fresh sync.');
             } catch (err: any) {
               console.error('[Profile] Nuke reset failed:', err);

@@ -1,12 +1,24 @@
 import * as MediaLibrary from 'expo-media-library';
 import * as ImageManipulator from 'expo-image-manipulator';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { supabase } from './supabase';
+import * as FileSystem from 'expo-file-system';
+import TextRecognition from '@react-native-ml-kit/text-recognition';
+import { ImageEmbeddingsModule, CLIP_VIT_BASE_PATCH32_IMAGE } from 'react-native-executorch';
+import { VectorIndex } from 'expo-vector-search';
 
 const ASYNC_STORAGE_INDEXED_KEY = '@picai_indexed_assets';
 const ASYNC_STORAGE_CURSOR_KEY = '@picai_last_media_cursor';
-const GEMINI_API_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
-const EMBEDDING_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent?key=${GEMINI_API_KEY}`;
+const getIndexPath = () => {
+  const docDir = FileSystem.Paths?.document?.uri || (FileSystem as any).documentDirectory;
+  const path = docDir + (docDir.endsWith('/') ? '' : '/') + 'local_vector_index.bin';
+  return path.replace(/^file:\/\//, '');
+};
+
+// Initialize the local image embeddings engine variable at the top of the file
+let imageEmbeddingsModel: any = null;
+
+// Replace Supabase with Local HNSW Indexing
+export const localIndex = new VectorIndex(512, { quantization: 'i8', metric: 'cos' });
 
 // ─── Abort Controller ─────────────────────────────────────────────────────────
 
@@ -80,35 +92,32 @@ async function saveIndexedAssetIds(ids: Set<string>): Promise<void> {
   }
 }
 
-async function generateImageEmbedding(base64Data: string, mimeType: string): Promise<number[] | null> {
-  if (!GEMINI_API_KEY) throw new Error('Missing Gemini API Key in .env');
-
-  const payload = {
-    model: 'models/gemini-embedding-2',
-    content: {
-      parts: [{ inlineData: { mimeType, data: base64Data } }],
-    },
-    outputDimensionality: 768,
-  };
-
-  const response = await fetch(EMBEDDING_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-
-  const data = (await response.json()) as EmbeddingResponse;
-
-  if (!response.ok || data.error) {
-    console.error('[Indexer] Gemini Embedding API Error:', data.error?.message || response.statusText);
-    return null;
+/**
+ * Hashes a string (like a UUID) into a signed 32-bit integer.
+ */
+export function hashStringToInt(str: string): number {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    const char = str.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash = hash & hash; // Convert to 32bit integer
   }
+  return hash;
+}
 
-  if (data.embedding && Array.isArray(data.embedding.values)) {
-    return data.embedding.values;
+/**
+ * Saves the mapping from the integer key back to the original local_asset_id
+ */
+export async function saveKeyMapping(numericKey: number, assetId: any): Promise<void> {
+  try {
+    const ASYNC_STORAGE_MAP_KEY = '@picai_vector_key_map';
+    const data = await AsyncStorage.getItem(ASYNC_STORAGE_MAP_KEY);
+    const map = data ? JSON.parse(data) : {};
+    map[numericKey] = assetId;
+    await AsyncStorage.setItem(ASYNC_STORAGE_MAP_KEY, JSON.stringify(map));
+  } catch (err) {
+    console.error('[Indexer] Error saving key mapping:', err);
   }
-
-  return null;
 }
 
 // ─── Gallery Stats ────────────────────────────────────────────────────────────
@@ -125,16 +134,28 @@ export async function getGalleryStats(): Promise<GalleryStats> {
     });
     const totalOnDevice = media.totalCount;
 
-    // Get total indexed in Supabase
-    const { data: { user } } = await supabase.auth.getUser();
-    const userId = user?.id || '00000000-0000-0000-0000-000000000000';
+    // We are running fully offline, so totalIndexed is just the count of our localIndex.
+    // If the index is empty, try to load it from disk first.
+    if (localIndex.count === 0) {
+      try {
+        const path = getIndexPath();
+        let fileExists = false;
+        if ((FileSystem as any).File) {
+          fileExists = new (FileSystem as any).File(path).exists;
+        } else {
+          // @ts-ignore
+          const fileInfo = await FileSystem.getInfoAsync(path);
+          fileExists = fileInfo.exists;
+        }
+        if (fileExists) {
+          localIndex.load(path);
+        }
+      } catch (err) {
+        console.log('[Indexer] No existing local index found on disk.');
+      }
+    }
 
-    const { count, error } = await supabase
-      .from('photo_embeddings')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', userId);
-
-    const totalIndexed = error ? 0 : (count ?? 0);
+    const totalIndexed = localIndex.count;
 
     return {
       totalOnDevice,
@@ -147,143 +168,153 @@ export async function getGalleryStats(): Promise<GalleryStats> {
   }
 }
 
-// ─── User-Controlled Batch Sync ───────────────────────────────────────────────
+// ─── Automated Local Indexing Lifecycle ───────────────────────────────────────
 
 /**
- * Processes exactly `batchSize` photos starting from the saved cursor position.
- * The user triggers this manually via the UI button.
+ * Automatically initializes models, checks for existing index, and processes all gallery assets.
  */
-export async function syncNextBatch(
-  batchSize: number = 50,
-  onProgress?: (status: BatchProgress) => void
-): Promise<BatchProgress> {
-  const progress: BatchProgress = {
-    isSyncing: true,
-    processed: 0,
-    batchSize,
-    succeeded: 0,
-    failed: 0,
-    error: null,
-  };
-
-  const updateProgress = (updates: Partial<BatchProgress>) => {
-    Object.assign(progress, updates);
-    onProgress?.({ ...progress });
-  };
-
+export async function autoIndexGallery(
+  onStatus: (status: string) => void
+): Promise<void> {
   _aborted = false;
 
   try {
-    // 1. Get current user
-    const { data: { user } } = await supabase.auth.getUser();
-    const userId = user?.id || '00000000-0000-0000-0000-000000000000';
+    // 1. Check if index already exists
+    if (localIndex.count === 0) {
+      try {
+        const path = getIndexPath();
+        let fileExists = false;
+        if ((FileSystem as any).File) {
+          fileExists = new (FileSystem as any).File(path).exists;
+        } else {
+          // @ts-ignore
+          const fileInfo = await FileSystem.getInfoAsync(path);
+          fileExists = fileInfo.exists;
+        }
+        if (fileExists) {
+          localIndex.load(path);
+        }
+      } catch (err) {
+        // ignore
+      }
+    }
 
-    // 2. Read saved cursor from AsyncStorage
-    const savedCursor = await AsyncStorage.getItem(ASYNC_STORAGE_CURSOR_KEY);
+    if (localIndex.count > 0) {
+      onStatus('Local AI indexing complete!');
+      return; // Already indexed
+    }
 
-    // 3. Fetch the next batch using cursor-based pagination
-    const fetchOptions: MediaLibrary.AssetsOptions = {
-      first: batchSize,
+    // 2. Ensure local models are initialized
+    if (!imageEmbeddingsModel) {
+      onStatus('Downloading local AI models (this happens once)...');
+      console.log("[Local Indexer] Starting download of text/image models...");
+      try {
+        imageEmbeddingsModel = await ImageEmbeddingsModule.fromModelName(CLIP_VIT_BASE_PATCH32_IMAGE);
+      } catch (err) {
+        console.error("[Local Indexer] Error loading Image model:", err);
+        onStatus('Error: Failed to load AI models.');
+        return;
+      }
+    }
+
+    // 3. Fetch up to 100 assets for initial setup limit
+    onStatus('Fetching gallery photos...');
+    const media = await MediaLibrary.getAssetsAsync({
+      first: 100,
       mediaType: ['photo'],
       sortBy: [MediaLibrary.SortBy.creationTime],
-    };
+    });
+    const allAssets = media.assets;
 
-    // Only pass 'after' if we have a cursor from a previous batch
-    if (savedCursor) {
-      fetchOptions.after = savedCursor;
+    if (allAssets.length === 0) {
+      onStatus('Local AI indexing complete!');
+      return;
     }
 
-    const media = await MediaLibrary.getAssetsAsync(fetchOptions);
-    const batchAssets = media.assets;
-
-    if (batchAssets.length === 0) {
-      updateProgress({ isSyncing: false, error: 'No more photos to index.' });
-      return progress;
-    }
-
-    // Update actual batch size to the real number of photos fetched
-    updateProgress({ batchSize: batchAssets.length });
-
-    // 4. Load existing indexed set
-    const indexedSet = await getIndexedAssetIds();
-
-    // 5. Process the batch
-    for (const asset of batchAssets) {
+    // 4. Process the batch
+    const totalAssets = allAssets.length;
+    for (let i = 0; i < totalAssets; i++) {
       if (_aborted) {
-        console.log('[Indexer] Batch sync aborted by user.');
-        updateProgress({ isSyncing: false, error: 'Sync was cancelled.' });
-        return progress;
+        console.log('[Local Indexer] Sync aborted by user.');
+        onStatus('Indexing aborted.');
+        return;
       }
 
+      const asset = allAssets[i];
+      onStatus(`Analyzing photo ${i + 1} of ${totalAssets}...`);
+      console.log(`[Local Indexer] Processing photo ${i + 1} of ${totalAssets}...`);
+
       try {
-        // Skip if already indexed
-        if (indexedSet.has(asset.id)) {
-          updateProgress({ processed: progress.processed + 1, succeeded: progress.succeeded + 1 });
-          continue;
-        }
-
         let fileUri = asset.uri;
+        let tempFileUri: string | null = null;
 
-        // Strict Path Resolution for iOS ph:// assets
         if (fileUri.startsWith('ph://')) {
           const info = await MediaLibrary.getAssetInfoAsync(asset.id);
           if (!info.localUri) {
-            throw new Error('Could not resolve local path (might be iCloud only).');
+            throw new Error('Could not resolve local path');
           }
           fileUri = info.localUri;
+        } else if (fileUri.startsWith('content://')) {
+           const cacheDir = FileSystem.Paths?.cache?.uri || (FileSystem as any).cacheDirectory;
+           const ext = asset.filename.split('.').pop() || 'jpg';
+           tempFileUri = cacheDir + (cacheDir.endsWith('/') ? '' : '/') + `temp_${asset.id}.${ext}`;
+           
+           if ((FileSystem as any).File) {
+               await new (FileSystem as any).File(fileUri).copy(new (FileSystem as any).File(tempFileUri));
+           } else {
+               // @ts-ignore
+               await FileSystem.copyAsync({ from: fileUri, to: tempFileUri });
+           }
+           fileUri = tempFileUri;
         }
 
-        // Downscale to 256px thumbnail
-        const manipResult = await ImageManipulator.manipulateAsync(
-          fileUri,
-          [{ resize: { width: 256 } }],
-          { compress: 0.5, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-        );
-
-        if (!manipResult.base64) {
-          throw new Error('ImageManipulator failed to generate base64');
+        // 3. Generate image embedding using the local device CPU/GPU
+        const imageVector = await imageEmbeddingsModel.forward(fileUri);
+        
+        // 4. Perform Optical Character Recognition (OCR) to extract text
+        let extractedText = '';
+        try {
+          // ML Kit expects local file URIs (like file:// or content://)
+          const ocrResult = await TextRecognition.recognize(fileUri);
+          extractedText = ocrResult?.text || '';
+        } catch (ocrErr) {
+          console.warn(`[Local Indexer] OCR Failed for ${asset.id}:`, ocrErr);
+        }
+        
+        // Clean up temporary file
+        if (tempFileUri) {
+           try {
+             if ((FileSystem as any).File) {
+                 const f = new (FileSystem as any).File(tempFileUri);
+                 if (f.exists) f.delete();
+             } else {
+                 // @ts-ignore
+                 await FileSystem.deleteAsync(tempFileUri, { idempotent: true });
+             }
+           } catch (e) {}
         }
 
-        const mimeType = inferMimeType(asset.filename);
-        const embedding = await generateImageEmbedding(manipResult.base64, mimeType);
-
-        if (embedding) {
-          const { error: dbError } = await supabase.from('photo_embeddings').upsert({
-            user_id: userId,
-            local_asset_id: asset.id,
-            embedding: embedding,
-          });
-
-          if (dbError) {
-            throw new Error(`Supabase Insert Error: ${dbError.message}`);
-          }
-
-          indexedSet.add(asset.id);
-          await saveIndexedAssetIds(indexedSet);
-          updateProgress({ processed: progress.processed + 1, succeeded: progress.succeeded + 1 });
+        if (imageVector) {
+          const numericKey = hashStringToInt(asset.id);
+          localIndex.add(numericKey, imageVector);
+          await saveKeyMapping(numericKey, { ...asset, extractedText });
         } else {
-          throw new Error('Gemini returned null embedding');
+          console.warn(`[Local Indexer] Null embedding for ${asset.id}`);
         }
       } catch (assetErr) {
-        console.warn(`[Indexer] Failed to process asset ${asset.id}`, assetErr);
-        updateProgress({ processed: progress.processed + 1, failed: progress.failed + 1 });
+        console.warn(`[Local Indexer] Failed to process asset ${asset.id}`, assetErr);
       }
-
-      // Rate limiter: 2-second delay per photo to prevent Gemini 429 errors
-      await new Promise(resolve => setTimeout(resolve, 2000));
     }
 
-    // 6. Save the new cursor so the next batch picks up where we left off
-    if (media.endCursor) {
-      await AsyncStorage.setItem(ASYNC_STORAGE_CURSOR_KEY, media.endCursor);
-      console.log(`[Indexer] Cursor saved: ${media.endCursor}`);
-    }
+    // 5. Explicitly write index to disk after loop
+    const finalPath = getIndexPath();
+    console.log("[Local Indexer] Attempting to save to:", finalPath);
+    localIndex.save(finalPath);
+    console.log("[Local Indexer] Success! Local vector database written to disk.");
+    onStatus('Local AI indexing complete!');
 
-    updateProgress({ isSyncing: false });
-    return progress;
   } catch (error: any) {
-    console.error('[Indexer] syncNextBatch error:', error);
-    updateProgress({ isSyncing: false, error: error.message || 'Unknown error occurred.' });
-    return progress;
+    console.error('[Local Indexer] autoIndexGallery error:', error);
+    onStatus('Error during indexing.');
   }
 }
