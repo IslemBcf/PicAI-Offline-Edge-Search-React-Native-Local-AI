@@ -32,9 +32,9 @@ The original version of PicAI was a cloud-connected powerhouse that utilized Goo
 
 ### 📸 V1 Screenshots (Cloud AI & Memories)
 <div style="display: flex; flex-direction: row; gap: 10px; overflow-x: auto;">
-  <img src="./assets/screenshots/1_Mem.png" width="250" alt="V1 Screenshot 1" />
-  <img src="./assets/screenshots/2_Mem.png" width="250" alt="V1 Screenshot 2" />
-  <img src="./assets/screenshots/3_Mem.png" width="250" alt="V1 Screenshot 3" />
+  <img src="./assets/screenshots/1_Mem.jpg" width="250" alt="V1 Screenshot 1" />
+  <img src="./assets/screenshots/2_Mem.jpg" width="250" alt="V1 Screenshot 2" />
+  <img src="./assets/screenshots/3_Mem.jpg" width="250" alt="V1 Screenshot 3" />
 </div>
 
 ---
